@@ -6,11 +6,27 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"sync"
 )
+
+// Counter tracks fetch counts for each repo
+type repoCounter struct {
+	mu         sync.Mutex
+	fetchCount int
+}
+
+var repoCounters = make(map[string]*repoCounter)
 
 func mirror(cfg config, r repo) (string, error) {
 	repoPath := path.Join(cfg.BasePath, r.Name)
 	outStr := ""
+
+	// Initialize counter for this repo if it doesn't exist
+	if repoCounters[r.Name] == nil {
+		repoCounters[r.Name] = &repoCounter{}
+	}
+	counter := repoCounters[r.Name]
+
 	if _, err := os.Stat(repoPath); err == nil {
 		// Directory exists, update.
 		cmd := exec.Command("git", "remote", "update", "--prune")
@@ -20,13 +36,32 @@ func mirror(cfg config, r repo) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("failed to update remote in %s: %w", repoPath, err)
 		}
-		if err := refreshMultiPackIndex(cfg, r); err != nil {
-			log.Printf("error refreshing multi-pack index for %s: %s", r.Name, err)
-		} else {
-			log.Printf("successfully refreshed multi-pack index for %s", r.Name)
+
+		// Increment fetch counter
+		counter.mu.Lock()
+		counter.fetchCount++
+		fetchCount := counter.fetchCount
+		counter.mu.Unlock()
+
+		// Check if we need to run multi-pack index
+		if r.MultiPackIndexInterval > 0 && fetchCount%r.MultiPackIndexInterval == 0 {
+			if err := refreshMultiPackIndex(cfg, r); err != nil {
+				log.Printf("error refreshing multi-pack index for %s: %s", r.Name, err)
+			} else {
+				log.Printf("successfully refreshed multi-pack index for %s (fetch #%d)", r.Name, fetchCount)
+			}
+		}
+
+		// Check if we need to run bitmap index
+		if r.BitmapIndexInterval > 0 && fetchCount%r.BitmapIndexInterval == 0 {
+			if err := refreshBitmapIndex(cfg, r); err != nil {
+				log.Printf("error refreshing bitmap index for %s: %s", r.Name, err)
+			} else {
+				log.Printf("successfully refreshed bitmap index for %s (fetch #%d)", r.Name, fetchCount)
+			}
 		}
 	} else if os.IsNotExist(err) {
-		// Clone
+		// Clone - always run bitmap index on first clone
 		parent := path.Dir(repoPath)
 		if err := os.MkdirAll(parent, 0755); err != nil {
 			return "", fmt.Errorf("failed to create parent directory for cloning %s, %s", repoPath, err)
@@ -36,11 +71,6 @@ func mirror(cfg config, r repo) (string, error) {
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return "", fmt.Errorf("failed to clone %s: %w", r.Origin, err)
-		}
-		if err := refreshBitmapIndex(cfg, r); err != nil {
-			log.Printf("error refreshing bitmap index for %s: %s", r.Name, err)
-		} else {
-			log.Printf("successfully refreshed bitmap index for %s", r.Name)
 		}
 		return string(out), err
 	} else {
